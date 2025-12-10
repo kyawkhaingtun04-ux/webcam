@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Live Detection with Custom Locations</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      padding: 16px;
+    }
+    #wrapper {
+      position: relative;
+      display: inline-block;
+    }
+    #video, #canvas {
+      border-radius: 8px;
+      border: 1px solid #d1d5db;
+      max-width: 100%;
+    }
+    #canvas {
+      position: absolute;
+      left: 0;
+      top: 0;
+      pointer-events: none;
+    }
+    button {
+      padding: 8px 16px;
+      border-radius: 999px;
+      border: none;
+      cursor: pointer;
+      font-size: 14px;
+      background: #2563eb;
+      color: white;
+    }
+    button:disabled {
+      background: #9ca3af;
+      cursor: not-allowed;
+    }
+    #log {
+      width: 100%;
+      max-width: 640px;
+      font-size: 12px;
+      white-space: pre-wrap;
+      background: #f9fafb;
+      border-radius: 8px;
+      padding: 8px;
+      border: 1px solid #e5e7eb;
+      max-height: 200px;
+      overflow: auto;
+    }
+    .zones {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .zones input {
+      padding: 4px 8px;
+      border-radius: 999px;
+      border: 1px solid #d1d5db;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <h1>Live Object Detection (All Objects + Custom Locations)</h1>
+
+  <!-- 🔹 You can change these names in the web -->
+  <div class="zones">
+    <label>
+      Left:
+      <input id="zoneLeft" value="Entrance" />
+    </label>
+    <label>
+      Center:
+      <input id="zoneCenter" value="Middle" />
+    </label>
+    <label>
+      Right:
+      <input id="zoneRight" value="Exit" />
+    </label>
+  </div>
+
+  <div>
+    <button id="startBtn">Start Live Detection</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+
+  <div id="wrapper">
+    <video id="video" autoplay playsinline width="640" height="480"></video>
+    <canvas id="canvas" width="640" height="480"></canvas>
+  </div>
+
+  <pre id="log"></pre>
+
+  <script>
+    // 🔗 Your YOLO backend on Render
+    const API_URL = "https://your-yolo-api.onrender.com/detect";
+
+    // 🔗 Optional: where to send data (Suzi cloud, etc.)
+    const CLOUD_DATA_URL = "https://your-cloud.onrender.com/live-data";
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const log = document.getElementById("log");
+
+    const zoneLeftInput = document.getElementById("zoneLeft");
+    const zoneCenterInput = document.getElementById("zoneCenter");
+    const zoneRightInput = document.getElementById("zoneRight");
+
+    let stream = null;
+    let intervalId = null;
+    let isProcessing = false;
+
+    function getZoneNameForPoint(cx, cy) {
+      // Get names from the UI (you can change any time)
+      const leftName = zoneLeftInput.value || "Left";
+      const centerName = zoneCenterInput.value || "Center";
+      const rightName = zoneRightInput.value || "Right";
+
+      const width = canvas.width;  // 640
+      const third = width / 3;     // ~213
+
+      if (cx < third) {
+        return leftName;
+      } else if (cx < third * 2) {
+        return centerName;
+      } else {
+        return rightName;
+      }
+    }
+
+    startBtn.onclick = async () => {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        video.srcObject = stream;
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        log.textContent = "Camera started. Detecting every 1.5s.";
+
+        intervalId = setInterval(runDetectionOnce, 1500);
+      } catch (err) {
+        console.error(err);
+        log.textContent = "Camera error: " + err.message;
+      }
+    };
+
+    stopBtn.onclick = () => {
+      stopBtn.disabled = true;
+      startBtn.disabled = false;
+
+      if (intervalId) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+
+      log.textContent = "Stopped.";
+    };
+
+    async function runDetectionOnce() {
+      if (!stream) return;
+      if (isProcessing) return;
+      isProcessing = true;
+
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      canvas.toBlob(async (blob) => {
+        if (!blob) {
+          isProcessing = false;
+          return;
+        }
+
+        const formData = new FormData();
+        formData.append("file", blob, "frame.jpg");
+
+        try {
+          const res = await fetch(API_URL, {
+            method: "POST",
+            body: formData,
+          });
+
+          if (!res.ok) {
+            const text = await res.text();
+            log.textContent = "API error: " + res.status + " / " + text;
+            isProcessing = false;
+            return;
+          }
+
+          const data = await res.json();
+
+          // Redraw video frame
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+          const enrichedDetections = [];
+
+          ctx.lineWidth = 2;
+          ctx.font = "16px sans-serif";
+
+          // 🔥 Loop all detections → EVERY object
+          data.detections.forEach(det => {
+            const w = det.x2 - det.x1;
+            const h = det.y2 - det.y1;
+            const cx = det.x1 + w / 2;
+            const cy = det.y1 + h / 2;
+
+            const locationName = getZoneNameForPoint(cx, cy);
+
+            // Draw rectangle
+            ctx.beginPath();
+            ctx.rect(det.x1, det.y1, w, h);
+            ctx.strokeStyle = "lime";
+            ctx.stroke();
+
+            const labelText =
+              `${det.label} ${(det.confidence * 100).toFixed(1)}% [${locationName}]`;
+            const textWidth = ctx.measureText(labelText).width;
+            ctx.fillStyle = "rgba(0,0,0,0.6)";
+            ctx.fillRect(det.x1, det.y1 - 20, textWidth + 8, 20);
+            ctx.fillStyle = "white";
+            ctx.fillText(labelText, det.x1 + 4, det.y1 - 5);
+
+            enrichedDetections.push({
+              label: det.label,
+              confidence: det.confidence,
+              x1: det.x1,
+              y1: det.y1,
+              x2: det.x2,
+              y2: det.y2,
+              cx,
+              cy,
+              location_name: locationName
+            });
+          });
+
+          // Show simple summary in log
+          log.textContent =
+            "Detections: " +
+            enrichedDetections.map(d => `${d.label}@${d.location_name}`).join(", ");
+
+          // 📡 Optional: send detections + locations to your cloud
+          const payload = {
+            timestamp: new Date().toISOString(),
+            detections: enrichedDetections
+          };
+
+          try {
+            await fetch(CLOUD_DATA_URL, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+          } catch (cloudErr) {
+            console.error("Cloud send error:", cloudErr);
+          }
+
+        } catch (err) {
+          console.error(err);
+          log.textContent = "Request error: " + err.message;
+        } finally {
+          isProcessing = false;
+        }
+      }, "image/jpeg");
+    }
+  </script>
+</body>
+</html>
